@@ -1,12 +1,11 @@
-
-
 /* ============================= IMPORTS ============================= */
 import express from "express";
 import cors from "cors";
+import compression from "compression";
 import { nanoid } from "nanoid";
 import { createClient } from "@supabase/supabase-js";
 import { format } from "date-fns-tz";
-import { createRequireUser, createRequireAdmin } from "./authMiddleware.js"; // ✅ CHANGED
+import { createRequireUser, createRequireAdmin } from "./authMiddleware.js";
 import dotenv from "dotenv";
 dotenv.config();
 
@@ -43,8 +42,8 @@ const supabase = createClient(
 );
 
 /* ============================= AUTH MIDDLEWARE ============================= */
-const requireUser = createRequireUser(supabase); // ✅ CHANGED
-const requireAdmin = createRequireAdmin(supabase); // ✅ CHANGED
+const requireUser = createRequireUser(supabase);
+const requireAdmin = createRequireAdmin(supabase);
 
 /* ============================= MIDDLEWARE ============================= */
 app.use(cors({
@@ -54,7 +53,27 @@ app.use(cors({
   allowedHeaders: ["Content-Type", "Authorization"],
 }));
 
+// JSON responses chhote bhejne ke liye (fast loading)
+app.use(compression());
+
 app.use(express.json());
+
+// 500ms se slow requests terminal me dikhenge (slow route pakadne ke liye)
+app.use((req, res, next) => {
+  const start = Date.now();
+
+  res.on("finish", () => {
+    const ms = Date.now() - start;
+
+    if (ms > 500) {
+      console.log(
+        `SLOW REQUEST: ${req.method} ${req.originalUrl.split("?")[0]} ${ms}ms`
+      );
+    }
+  });
+
+  next();
+});
 
 /* ============================= CACHE AND LOCKS ============================= */
 const tournamentRooms = {};
@@ -142,41 +161,27 @@ const runWithTournamentJoinLock = async (matchKey, task) => {
 
 /* ============================= DATABASE TOURNAMENT CONFIG ============================= */
 
-const getTournamentConfig = async (tournamentId) => {
-  const id = cleanString(tournamentId);
+const TOURNAMENT_COLUMNS = [
+  "tournament_id",
+  "tournament_name",
+  "game_mode",
+  "match_type",
+  "map",
+  "date",
+  "time",
+  "entry_fee",
+  "prize_pool",
+  "per_kill",
+  "slots",
+  "rules",
+  "image_url",
+  "status",
+  "published",
+  "tournament_status",
+].join(",");
 
-  if (!id) {
-    return { success: false, message: "Tournament ID required" };
-  }
-
-  const { data, error } = await supabase
-    .from("create_tournament")
-    .select(`
-      tournament_id,
-      tournament_name,
-      game_mode,
-      match_type,
-      map,
-      date,
-      time,
-      entry_fee,
-      prize_pool,
-      per_kill,
-      slots,
-      rules,
-      image_url,
-      status,
-      published,
-      tournament_status
-    `)
-    .eq("tournament_id", id)
-    .maybeSingle();
-
-  if (error) {
-    console.error("TOURNAMENT CONFIG ERROR:", error);
-    return { success: false, message: "Could not load tournament configuration" };
-  }
-
+// Row ko validate karke config banata hai (single aur batch dono use karte hain)
+const buildTournamentConfig = (data) => {
   if (!data) {
     return { success: false, message: "Tournament not found" };
   }
@@ -228,6 +233,184 @@ const getTournamentConfig = async (tournamentId) => {
       date: String(data.date),
     },
   };
+};
+
+/*
+  Tournament config ka chhota cache (5 sec).
+  Cards/slots check baar baar DB nahi jayenge.
+  Join karte time hamesha fresh data use hota hai (paisa safe).
+*/
+const tournamentConfigCache = new Map();
+const CONFIG_CACHE_MS = 5000;
+const CONFIG_CACHE_MAX = 500;
+
+const readConfigCache = (id) => {
+  const hit = tournamentConfigCache.get(id);
+
+  if (hit && hit.expiresAt > Date.now()) return hit.result;
+
+  if (hit) tournamentConfigCache.delete(id);
+
+  return null;
+};
+
+const writeConfigCache = (id, result) => {
+  // Sirf valid config cache hoga (publish hote hi dikhna chahiye)
+  if (!result.success) return;
+
+  if (tournamentConfigCache.size >= CONFIG_CACHE_MAX) {
+    tournamentConfigCache.clear();
+  }
+
+  tournamentConfigCache.set(id, {
+    result,
+    expiresAt: Date.now() + CONFIG_CACHE_MS,
+  });
+};
+
+const getTournamentConfig = async (tournamentId, { fresh = false } = {}) => {
+  const id = cleanString(tournamentId);
+
+  if (!id) {
+    return { success: false, message: "Tournament ID required" };
+  }
+
+  if (!fresh) {
+    const cached = readConfigCache(id);
+
+    if (cached) return cached;
+  }
+
+  const { data, error } = await supabase
+    .from("create_tournament")
+    .select(TOURNAMENT_COLUMNS)
+    .eq("tournament_id", id)
+    .maybeSingle();
+
+  if (error) {
+    console.error("TOURNAMENT CONFIG ERROR:", error);
+    return { success: false, message: "Could not load tournament configuration" };
+  }
+
+  const result = buildTournamentConfig(data);
+
+  writeConfigCache(id, result);
+
+  return result;
+};
+
+// Kai tournaments ka config ek hi query me
+const getTournamentConfigs = async (ids) => {
+  const results = new Map();
+  const missing = [];
+
+  for (const id of ids) {
+    const cached = readConfigCache(id);
+
+    if (cached) {
+      results.set(id, cached);
+    } else {
+      missing.push(id);
+    }
+  }
+
+  if (missing.length > 0) {
+    const { data, error } = await supabase
+      .from("create_tournament")
+      .select(TOURNAMENT_COLUMNS)
+      .in("tournament_id", missing);
+
+    if (error) {
+      console.error("TOURNAMENT CONFIGS ERROR:", error);
+
+      for (const id of missing) {
+        results.set(id, {
+          success: false,
+          message: "Could not load tournament configuration",
+        });
+      }
+
+      return results;
+    }
+
+    const rowsById = new Map(
+      (data || []).map((row) => [cleanString(row.tournament_id), row])
+    );
+
+    for (const id of missing) {
+      const result = buildTournamentConfig(rowsById.get(id));
+
+      writeConfigCache(id, result);
+      results.set(id, result);
+    }
+  }
+
+  return results;
+};
+
+/* ============================= MATCH COUNTS (BATCH) ============================= */
+let countRpcWarned = false;
+
+const getMatchCounts = async (matchKeys) => {
+  const counts = new Map();
+
+  if (matchKeys.length === 0) return counts;
+
+  // Best: ek SQL function se saare counts ek query me
+  const { data, error } = await supabase.rpc("tournament_match_counts", {
+    p_keys: matchKeys,
+  });
+
+  if (!error && Array.isArray(data)) {
+    data.forEach((row) => {
+      counts.set(cleanString(row.match_key), Number(row.total) || 0);
+    });
+
+    return counts;
+  }
+
+  if (error && !countRpcWarned) {
+    countRpcWarned = true;
+
+    console.warn(
+      "tournament_match_counts RPC not found, using slower fallback:",
+      error.message
+    );
+  }
+
+  // Fallback: parallel count queries
+  await Promise.all(
+    matchKeys.map(async (key) => {
+      const { count, error: countError } = await supabase
+        .from("tournament_joins")
+        .select("*", { count: "exact", head: true })
+        .eq("match_key", key);
+
+      if (countError) throw new Error(countError.message);
+
+      counts.set(key, count || 0);
+    })
+  );
+
+  return counts;
+};
+
+const getJoinedMatchKeys = async (profileId, matchKeys) => {
+  const joined = new Set();
+
+  if (!profileId || matchKeys.length === 0) return joined;
+
+  const { data, error } = await supabase
+    .from("tournament_joins")
+    .select("match_key")
+    .eq("profile_id", profileId)
+    .in("match_key", matchKeys);
+
+  if (error) throw new Error(error.message);
+
+  (data || []).forEach((row) => joined.add(cleanString(row.match_key)));
+
+  return joined;
 };
 
 /* ============================= DEPOSIT RATE LIMIT ============================= */
@@ -360,18 +543,64 @@ const getUserAccount = async (profileId) => {
   return { success: true, user: data };
 };
 
+/* ============================= GET USER + BALANCE (JOIN ke liye, ek query) ============================= */
+const getUserForJoin = async (profileId) => {
+  const id = cleanString(profileId);
+
+  if (!id) return { success: false, message: "profileId required" };
+
+  const { data, error } = await supabase
+    .from("registeruser")
+    .select("profile_id, username, email, verified, balance")
+    .eq("profile_id", id)
+    .single();
+
+  if (error || !data) {
+    return { success: false, message: "User account not found" };
+  }
+
+  const balance = Number(data.balance || 0);
+
+  if (!Number.isFinite(balance)) {
+    return { success: false, message: "Invalid wallet balance" };
+  }
+
+  return {
+    success: true,
+    user: {
+      profile_id: data.profile_id,
+      username: data.username,
+      email: data.email,
+      verified: data.verified,
+    },
+    balance,
+  };
+};
+
 /* ============================= DEDUCT ENTRY FEE ============================= */
-const deductTournamentEntryFee = async (profileId, amount) => {
+const deductTournamentEntryFee = async (
+  profileId,
+  amount,
+  knownBalance = null
+) => {
   const entryFee = Number(amount);
 
   if (!Number.isFinite(entryFee) || entryFee < 0) {
     return { success: false, message: "Invalid entry fee" };
   }
 
-  const balanceResult = await getUserBalance(profileId);
-  if (!balanceResult.success) return balanceResult;
+  let currentBalance;
 
-  const currentBalance = balanceResult.balance;
+  if (Number.isFinite(knownBalance)) {
+    // Balance abhi-abhi padha ja chuka hai (extra query nahi).
+    // Neeche .eq("balance", currentBalance) se race condition safe rehti hai.
+    currentBalance = knownBalance;
+  } else {
+    const balanceResult = await getUserBalance(profileId);
+    if (!balanceResult.success) return balanceResult;
+
+    currentBalance = balanceResult.balance;
+  }
 
   if (currentBalance < entryFee) {
     return {
@@ -501,7 +730,6 @@ app.get("/api/my-balance", async (req, res) => {
 });
 
 /* ============================= CLEAR APPROVED DEPOSITS ============================= */
-// ✅ CHANGED: requireAdmin added
 app.delete("/api/admin/clear-approved/:profileId", requireAdmin, async (req, res) => {
   try {
     const profileId = cleanString(req.params.profileId);
@@ -641,7 +869,10 @@ app.post("/api/join-tournament", async (req, res) => {
   }
 
   try {
-    const configResult = await getTournamentConfig(tournamentId);
+    // Join me hamesha FRESH config (cache nahi), taaki fee/slots galat na ho
+    const configResult = await getTournamentConfig(tournamentId, {
+      fresh: true,
+    });
 
     if (!configResult.success) {
       return res.status(400).json({
@@ -671,7 +902,22 @@ app.post("/api/join-tournament", async (req, res) => {
     );
 
     return await runWithTournamentJoinLock(matchKey, async () => {
-      const account = await getUserAccount(profileId);
+      // 3 reads ek saath (pehle ek ke baad ek hote the)
+      const [account, existingResult, countResult] = await Promise.all([
+        getUserForJoin(profileId),
+
+        supabase
+          .from("tournament_joins")
+          .select("id")
+          .eq("match_key", matchKey)
+          .eq("profile_id", profileId)
+          .maybeSingle(),
+
+        supabase
+          .from("tournament_joins")
+          .select("*", { count: "exact", head: true })
+          .eq("match_key", matchKey),
+      ]);
 
       if (!account.success) {
         return res.status(404).json({
@@ -689,12 +935,7 @@ app.post("/api/join-tournament", async (req, res) => {
         });
       }
 
-      const { data: existingJoin, error: existingError } = await supabase
-        .from("tournament_joins")
-        .select("id")
-        .eq("match_key", matchKey)
-        .eq("profile_id", profileId)
-        .maybeSingle();
+      const { data: existingJoin, error: existingError } = existingResult;
 
       if (existingError) {
         return res.status(500).json({
@@ -711,10 +952,7 @@ app.post("/api/join-tournament", async (req, res) => {
         });
       }
 
-      const { count, error: countError } = await supabase
-        .from("tournament_joins")
-        .select("*", { count: "exact", head: true })
-        .eq("match_key", matchKey);
+      const { count, error: countError } = countResult;
 
       if (countError) {
         return res.status(500).json({
@@ -730,18 +968,12 @@ app.post("/api/join-tournament", async (req, res) => {
         });
       }
 
-      const balanceBefore = await getUserBalance(profileId);
-
-      if (!balanceBefore.success) {
-        return res.status(404).json({
-          success: false,
-          message: balanceBefore.message,
-        });
-      }
+      const balanceBefore = account.balance;
 
       const deduction = await deductTournamentEntryFee(
         profileId,
-        tournament.entry_fee
+        tournament.entry_fee,
+        balanceBefore
       );
 
       if (!deduction.success) {
@@ -751,7 +983,7 @@ app.post("/api/join-tournament", async (req, res) => {
             .toLowerCase()
             .includes("insufficient"),
           message: deduction.message,
-          balance: deduction.currentBalance ?? balanceBefore.balance,
+          balance: deduction.currentBalance ?? balanceBefore,
         });
       }
 
@@ -902,16 +1134,21 @@ app.get("/api/tournament-slots-count/:tournamentId", async (req, res) => {
   try {
     const tournamentId = cleanString(req.params.tournamentId);
 
+    // Cached config (5 sec) => ab har request par create_tournament query nahi
     const configResult = await getTournamentConfig(tournamentId);
 
-    if (!configResult.success) {
-      return res.status(400).json({
-        success: false,
-        message: configResult.message,
-        registered: 0,
-        max: 0,
-      });
-    }
+   if (!configResult.success) {
+  const isDeleted =
+    configResult.message === "Tournament not found";
+
+  return res.status(200).json({
+    success: false,
+    deleted: isDeleted,
+    message: configResult.message,
+    registered: 0,
+    max: 0,
+  });
+}
 
     const tournament = configResult.tournament;
 
@@ -967,7 +1204,143 @@ app.get("/api/tournament-slots-count/:tournamentId", async (req, res) => {
   }
 });
 
-/* ============================= MY MATCHES ============================= */
+/* ============================= TOURNAMENTS STATUS (BATCH) =============================
+  NEW: Home ke saare cards ka slots + joined status ek hi request me.
+  Pehle: har card ke liye 2 requests (slots-count + check-join).
+  Ab: poore Home ke liye sirf 1 request.
+
+  POST /api/tournaments-status
+  body: {
+    profileId: "BGMI-8523",           // optional (guest ho to khali)
+    tournaments: [
+      { tournamentId: "ABC123", date: "2026-11-30", time: "18:00" }
+    ]
+  }
+*/
+app.post("/api/tournaments-status", async (req, res) => {
+  try {
+    const profileId = cleanString(req.body?.profileId);
+
+    const rawItems = Array.isArray(req.body?.tournaments)
+      ? req.body.tournaments.slice(0, 50)
+      : [];
+
+    const wanted = rawItems
+      .map((item) => {
+        const tournamentId = cleanString(item?.tournamentId);
+        const requestDate = cleanString(item?.date);
+        const requestTime = cleanString(item?.time);
+
+        return {
+          tournamentId,
+          requestDate,
+          requestTime,
+          matchKey: createMatchKey(tournamentId, requestDate, requestTime),
+        };
+      })
+      .filter((item) => item.tournamentId && item.matchKey);
+
+    if (wanted.length === 0) {
+      return res.json({ success: true, statuses: [] });
+    }
+
+    const ids = [...new Set(wanted.map((item) => item.tournamentId))];
+
+    // 1 query: saare tournaments ka config
+    const configs = await getTournamentConfigs(ids);
+
+    // Sirf sahi date/time wale tournaments ke match keys
+    const validKeys = [
+      ...new Set(
+        wanted
+          .filter((item) => {
+            const config = configs.get(item.tournamentId);
+
+            if (!config?.success) return false;
+
+            const expectedKey = createMatchKey(
+              item.tournamentId,
+              config.tournament.date,
+              config.tournament.time
+            );
+
+            return item.matchKey === expectedKey;
+          })
+          .map((item) => item.matchKey)
+      ),
+    ];
+
+    // 2 queries ek saath: slots count + user joined
+    const [counts, joinedKeys] = await Promise.all([
+      getMatchCounts(validKeys),
+      getJoinedMatchKeys(profileId, validKeys),
+    ]);
+
+    const statuses = wanted.map((item) => {
+      const config = configs.get(item.tournamentId);
+
+      const base = {
+        tournamentId: item.tournamentId,
+        date: item.requestDate,
+        time: item.requestTime,
+      };
+
+      if (!config?.success) {
+        return {
+          ...base,
+          ok: false,
+          message: config?.message || "Tournament unavailable",
+          registered: 0,
+          max: 0,
+          joined: false,
+        };
+      }
+
+      const tournament = config.tournament;
+
+      const expectedKey = createMatchKey(
+        item.tournamentId,
+        tournament.date,
+        tournament.time
+      );
+
+      if (item.matchKey !== expectedKey) {
+        return {
+          ...base,
+          ok: false,
+          message: "Tournament date or time mismatch",
+          registered: 0,
+          max: tournament.slots,
+          joined: false,
+        };
+      }
+
+      const registered = counts.get(item.matchKey) || 0;
+
+      return {
+        ...base,
+        ok: true,
+        matchKey: item.matchKey,
+        registered,
+        max: tournament.slots,
+        remaining: Math.max(0, tournament.slots - registered),
+        joined: joinedKeys.has(item.matchKey),
+      };
+    });
+
+    res.set("Cache-Control", "no-store");
+
+    return res.json({ success: true, statuses });
+  } catch (err) {
+    console.error("TOURNAMENTS STATUS ERROR:", err);
+
+    return res.status(500).json({
+      success: false,
+      message: "Could not load tournament status",
+      statuses: [],
+    });
+  }
+});
 
 /* ============================= MY MATCHES ============================= */
 app.get("/api/my-matches", async (req, res) => {
@@ -1232,6 +1605,9 @@ const refundAndDeleteTournament = async (req, res) => {
       });
     }
 
+    // Tournament delete hua => cache turant saaf
+    tournamentConfigCache.delete(tournamentId);
+
     return res.json({
       success: true,
       message: "Tournament deleted and player entry fees refunded successfully.",
@@ -1299,7 +1675,7 @@ app.delete("/api/admin/tournament/:id", async (req, res) => {
 });
 
 /* ============================= CREATE DEPOSIT ============================= */
-// ✅ CHANGED: requireUser added, profileId now comes from the login token
+// requireUser: profileId login token se aati hai
 app.post("/api/deposit", requireUser, async (req, res) => {
   // body ke profileId par bharosa nahi: token wali profile_id hi use hogi
   const profileId = cleanString(req.player.profile_id);
@@ -1447,7 +1823,7 @@ app.post("/api/deposit", requireUser, async (req, res) => {
 });
 
 /* ============================= APPROVE / REJECT DEPOSIT ============================= */
-// ✅ CHANGED: requireAdmin + atomic Supabase RPC (approve_deposit / reject_deposit)
+// requireAdmin + atomic Supabase RPC (approve_deposit / reject_deposit)
 app.put("/api/admin/deposit-status/:id", requireAdmin, async (req, res) => {
   const status = cleanString(req.body?.status).toLowerCase();
   const depositId = Number(req.params.id);
@@ -1564,15 +1940,8 @@ app.put("/api/admin/deposit-status/:id", requireAdmin, async (req, res) => {
 });
 
 /* ============================= DELETE DEPOSIT ============================= */
-// ✅ CHANGED: requireAdmin added
 app.delete("/api/admin/deposit/:id", requireAdmin, async (req, res) => {
   try {
-    const { data: deposit } = await supabase
-      .from("DepositUser")
-      .select("profile_id, status, amount")
-      .eq("id", req.params.id)
-      .single();
-
     const { error } = await supabase
       .from("DepositUser")
       .delete()
@@ -1596,7 +1965,7 @@ app.delete("/api/admin/deposit/:id", requireAdmin, async (req, res) => {
 });
 
 /* ============================= USER DEPOSITS ============================= */
-// ✅ CHANGED: requireUser added, user ko sirf apni history milegi
+// requireUser: user ko sirf apni history milegi
 app.get("/api/deposits", requireUser, async (req, res) => {
   res.set({
     "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate",
@@ -1646,7 +2015,6 @@ app.get("/api/deposits", requireUser, async (req, res) => {
 });
 
 /* ============================= ADMIN DEPOSITS ============================= */
-// ✅ CHANGED: requireAdmin added
 app.get("/api/admin/deposits", requireAdmin, async (req, res) => {
   try {
     const { data, error } = await supabase
@@ -1672,8 +2040,8 @@ app.listen(PORT, "0.0.0.0", () => {
   console.log("======================================");
   console.log("BGMI SERVER RUNNING ON PORT", PORT);
   console.log(`Health: http://localhost:${PORT}/health`);
-  console.log("Tournament configuration: DATABASE DYNAMIC");
-  console.log("Entry fee: FROM create_tournament");
+  console.log("Tournament configuration: DATABASE DYNAMIC (5 sec cache)");
+  console.log("Entry fee: FROM create_tournament (fresh on join)");
   console.log("Slots: FROM create_tournament");
   console.log("Date/time: DATABASE VALIDATED");
   console.log("Match key: NORMALIZED HH:MM:SS");
@@ -1682,6 +2050,8 @@ app.listen(PORT, "0.0.0.0", () => {
   console.log("Deposit APIs: ACTIVE (user + admin auth)");
   console.log("Deposit approval: ATOMIC RPC");
   console.log("My Matches: PROFILE FILTER");
+  console.log("Batch status endpoint: /api/tournaments-status");
+  console.log("Response compression: ACTIVE");
   console.log("Room storage: SUPABASE");
   console.log("======================================");
 });
